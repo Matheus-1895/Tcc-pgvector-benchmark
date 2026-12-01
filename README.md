@@ -1,335 +1,398 @@
-# TCC — Benchmark de Busca Vetorial com PostgreSQL e pgvector
+# Avaliação de Desempenho de Busca Vetorial no PostgreSQL com pgvector
 
-> Projeto de Trabalho de Conclusão de Curso (TCC) em Engenharia da Computação, voltado à avaliação de desempenho de mecanismos de busca vetorial utilizando PostgreSQL e pgvector, além da exploração estatística de dados históricos do futebol brasileiro.
+**Sequential Scan vs. IVFFlat vs. HNSW**
 
----
+Este repositório contém o código, a configuração do ambiente e os resultados do experimento do TCC **"Avaliação de desempenho e eficiência de mecanismos de busca vetorial (Sequential Scan vs. IVFFlat vs. HNSW) em bancos de dados relacionais utilizando PostgreSQL e pgvector"**.
 
-## Sobre o projeto
+Com ele você consegue **reproduzir todo o experimento**: subir o banco de dados, carregar a base, executar o benchmark e gerar os gráficos apresentados no artigo.
 
-Este projeto tem como objetivo explorar, implementar e avaliar mecanismos de busca vetorial utilizando PostgreSQL e a extensão pgvector, investigando aspectos relacionados ao desempenho, escalabilidade, latência, consumo de memória e qualidade da recuperação de dados.
-
-O trabalho está relacionado ao crescimento das aplicações de Inteligência Artificial, Machine Learning, Processamento de Linguagem Natural (PLN) e sistemas de recuperação de informações, nos quais embeddings são utilizados para representar dados em espaços vetoriais.
-
-A busca vetorial permite identificar elementos semanticamente semelhantes por meio de comparações matemáticas entre vetores, sendo utilizada em aplicações como sistemas de recomendação, busca semântica, recuperação de documentos e arquiteturas RAG (Retrieval-Augmented Generation).
-
-Além dos experimentos com busca vetorial, o projeto possui um módulo de análise estatística de dados do futebol, desenvolvido em Python, que permite investigar características de clubes, jogadores, gols e cartões a partir de arquivos CSV.
+> **Autor:** Matheus Ribeiro · **Orientador:** Vitor Amadeu · **Instituição:** Universidade Veiga de Almeida.
 
 ---
 
-## Objetivos
+## Sumário
 
-### Objetivo geral
-
-Investigar e avaliar o desempenho da utilização do PostgreSQL com a extensão pgvector para armazenamento, indexação e recuperação de dados vetoriais, analisando aspectos de desempenho, escalabilidade, consumo de recursos e qualidade dos resultados recuperados.
-
-### Objetivos específicos
-
-- Compreender o funcionamento dos embeddings e sua representação vetorial.
-- Explorar a utilização da extensão pgvector no PostgreSQL.
-- Implementar e executar experimentos de busca vetorial.
-- Investigar mecanismos de indexação e recuperação de vetores.
-- Avaliar o desempenho das consultas em diferentes cenários.
-- Analisar aspectos relacionados à latência e consumo de memória.
-- Investigar a relação entre desempenho e qualidade da recuperação.
-- Gerar gráficos para visualização dos resultados experimentais.
-- Desenvolver análises estatísticas complementares utilizando dados do futebol.
-- Identificar características estatísticas de clubes e jogadores a partir de dados históricos.
+1. [Visão geral](#1-visão-geral)
+2. [Conceitos rápidos](#2-conceitos-rápidos)
+3. [A base de dados](#3-a-base-de-dados)
+4. [Como o benchmark funciona](#4-como-o-benchmark-funciona)
+5. [Estrutura do repositório](#5-estrutura-do-repositório)
+6. [Pré-requisitos](#6-pré-requisitos)
+7. [Passo a passo para executar](#7-passo-a-passo-para-executar)
+8. [Reproduzindo tabelas e gráficos](#8-reproduzindo-tabelas-e-gráficos)
+9. [Ambiente Docker](#9-ambiente-docker)
+10. [Resultados de referência](#10-resultados-de-referência)
+11. [Personalizando o experimento](#11-personalizando-o-experimento)
+12. [Problemas comuns](#12-problemas-comuns)
+13. [Reprodutibilidade e limitações](#13-reprodutibilidade-e-limitações)
 
 ---
 
-## Tecnologias utilizadas
+## 1. Visão geral
 
-| Tecnologia | Aplicação |
+O objetivo do trabalho é comparar, em um banco relacional (**PostgreSQL 16** com a extensão **pgvector**), três estratégias de busca por vizinhos mais próximos (*k-NN*):
+
+| Estratégia | Tipo | Ideia central |
+|---|---|---|
+| **Sequential Scan** | Busca exata | Compara a consulta com **todos** os vetores da tabela. |
+| **IVFFlat** | Busca aproximada (ANN) | Divide os vetores em grupos (*lists*) e pesquisa só em alguns deles (*probes*). |
+| **HNSW** | Busca aproximada (ANN) | Navega por um grafo hierárquico de vizinhança. |
+
+Os métodos são comparados quanto a:
+
+- **Latência** (média, mediana, desvio padrão, p95 e p99);
+- **Recall@10** (qualidade da resposta em relação à busca exata);
+- **Tempo de construção** do índice;
+- **Espaço em disco** ocupado pelo índice.
+
+Os testes são feitos em **três escalas** de dados (N = tamanho real da base, 10.000 e 50.000 vetores).
+
+---
+
+## 2. Conceitos rápidos
+
+Se você está chegando agora, estes termos aparecem o tempo todo:
+
+- **Vetor (embedding):** uma lista de números que representa um item. Aqui, cada jogador é um vetor de **8 dimensões**.
+- **Distância L2 (euclidiana):** mede o quão "parecidos" dois vetores são. Quanto menor, mais parecidos. No pgvector é o operador `<->`.
+- **k-NN:** encontrar os *k* vetores mais próximos de uma consulta. Aqui, **k = 10**.
+- **Recall@10:** de 0 a 1, indica quantos dos 10 vizinhos verdadeiros o índice aproximado conseguiu encontrar. `1.0` significa que acertou todos.
+- **IVFFlat:** parâmetros `lists` (quantidade de grupos criados) e `probes` (quantos grupos são pesquisados por consulta). Mais `probes` = mais preciso e mais lento.
+- **HNSW:** parâmetros `m` (conexões por nó do grafo), `ef_construction` (esforço na construção) e `ef_search` (esforço na busca). Valores maiores = mais preciso, mais lento e mais espaço.
+
+---
+
+## 3. A base de dados
+
+Os dados vêm de arquivos CSV do **Campeonato Brasileiro** (Kaggle) com partidas, gols e cartões:
+
+- `campeonato-brasileiro-full.csv`
+- `campeonato-brasileiro-gols.csv`
+- `campeonato-brasileiro-cartoes.csv`
+
+> **Fonte dos dados:** [https://www.kaggle.com/datasets/adaoduque/campeonato-brasileiro-de-futebol]
+
+O script `etp_kaggle.py` (ETL) consolida essas tabelas **por atleta** e gera **8 características determinísticas**:
+
+| # | Dimensão | Descrição |
+|---|---|---|
+| 1 | `gols_totais` | Total de gols (excluindo gols contra) |
+| 2 | `gols_penalti` | Gols de pênalti |
+| 3 | `cartoes_amarelos` | Total de cartões amarelos |
+| 4 | `cartoes_vermelhos` | Total de cartões vermelhos |
+| 5 | `min_medio_gols` | Minuto médio em que o atleta marca |
+| 6 | `min_medio_cartoes` | Minuto médio em que o atleta recebe cartão |
+| 7 | `num_clubes` | Quantidade de clubes distintos |
+| 8 | `num_temporadas` | Quantidade de temporadas ativas (mínimo 1) |
+
+Todas as dimensões passam por **normalização Min-Max para o intervalo [0, 1]** e são gravadas na tabela `players_vectors_8d` (coluna `features vector(8)`). A base real resultante tem **2.455 atletas**.
+
+### Escalas sintéticas
+
+Para testar escalabilidade, o benchmark cria bases maiores a partir da base real:
+
+1. sorteia vetores reais **com reposição**;
+2. soma **ruído gaussiano** (média 0, desvio 0,02);
+3. limita os valores ao intervalo [0, 1].
+
+Isso gera as escalas de **10.000** e **50.000** vetores de forma reprodutível (sementes fixas).
+
+---
+
+## 4. Como o benchmark funciona
+
+O script `benchmark_8d.py` executa, para **cada escala**:
+
+1. **Carrega** os vetores e recria a tabela `bench_players_8d`.
+2. Gera **200 vetores de consulta** (semente fixa `100`).
+3. Executa o **Sequential Scan forçado** (`enable_indexscan = off`). Seus resultados são o *ground truth* (resposta exata) para calcular o recall.
+4. Testa o **IVFFlat** para uma grade de `lists` (ver [seção 11](#11-personalizando-o-experimento)) combinada com `probes ∈ {1, 5, 10, 20}`.
+5. Testa o **HNSW** com `(m, ef_construction) ∈ {(16, 64), (32, 128)}` combinado com `ef_search ∈ {10, 40, 100}`.
+
+### Detalhes de medição
+
+- **Warm-up:** 20 consultas antes de cada medição, para aquecer o cache.
+- **Latência no cliente (`lat_*`):** tempo medido no Python (`time.perf_counter`) em torno de `execute` + `fetchall`.
+- **Latência no motor (`lat_engine_avg`):** `Execution Time` retornado por `EXPLAIN (ANALYZE, FORMAT JSON)`.
+- **Recall@10:** um resultado aproximado conta como acerto se sua distância é menor ou igual à distância do 10º vizinho da busca exata (tolerância de `1e-6`).
+- **Auditoria do plano:** a coluna `audited_node_type` registra o tipo de nó que o PostgreSQL realmente usou (por exemplo `Index Scan` ou `Seq Scan`), para confirmar que o índice foi utilizado.
+
+### Dois modos de execução
+
+| Modo | Como funciona | O que mede |
+|---|---|---|
+| **Forced IndexScan** / **Forced SeqScan** | Desabilita o *seq scan* (ou o *index scan*) para forçar a estratégia testada | Desempenho puro de cada método (200 consultas) |
+| **Natural Planner** | Deixa o planejador escolher livremente | Se o PostgreSQL escolhe o índice por conta própria. Usa **uma consulta** (a primeira) e o tempo do `EXPLAIN ANALYZE` |
+
+> Os gráficos usam apenas os resultados do modo **forçado**, por terem 200 consultas por configuração.
+
+---
+
+## 5. Estrutura do repositório
+
+```
+.
+├── arquivos/                    # CSVs do Kaggle (entrada do ETL)
+│   ├── campeonato-brasileiro-full.csv
+│   ├── campeonato-brasileiro-gols.csv
+│   └── campeonato-brasileiro-cartoes.csv
+├── docker-compose.yml           # Banco PostgreSQL 16 + pgvector
+├── requirements.txt             # Dependências Python
+├── etp_kaggle.py                # ETL: CSVs -> vetores 8D no PostgreSQL
+├── benchmark_8d.py              # Benchmark (SeqScan, IVFFlat, HNSW)
+├── gerar_graficos.py            # Gera os gráficos do artigo
+├── results_8d_oficial.csv       # Resultados coletados (saída do benchmark)
+├── graficos_tcc/                # Gráficos gerados (PNG)
+└── README.md
+```
+
+---
+
+## 6. Pré-requisitos
+
+- **Git**
+- **Docker** e **Docker Compose** (versão com o comando `docker compose`)
+- **Python** 3.9 ou superior 
+- Porta **5432** livre na sua máquina (ou ajuste, ver [Problemas comuns](#12-problemas-comuns))
+- Recursos sugeridos: 2 CPUs e 4 GB de RAM livres para o contêiner do banco
+
+---
+
+## 7. Passo a passo para executar
+
+> **A ordem importa:** cada etapa depende da anterior.
+
+### Passo 1 — Clonar o repositório
+
+```bash
+git clone [URL-DO-REPOSITORIO]
+cd [NOME-DA-PASTA]
+```
+
+### Passo 2 — Criar o ambiente virtual e instalar as dependências
+
+**Linux / macOS**
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+**Windows (PowerShell)**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+### Passo 3 — Colocar os dados do Kaggle na pasta `arquivos/`
+
+Confirme que os três CSVs estão em `arquivos/` (se o repositório já os inclui, não precisa fazer nada; caso contrário, baixe-os em https://www.kaggle.com/datasets/adaoduque/campeonato-brasileiro-de-futebol:
+
+```
+arquivos/campeonato-brasileiro-full.csv
+arquivos/campeonato-brasileiro-gols.csv
+arquivos/campeonato-brasileiro-cartoes.csv
+```
+
+### Passo 4 — Subir o banco de dados (Docker)
+
+```bash
+docker compose up -d
+```
+
+Verifique se o banco está pronto:
+
+```bash
+docker exec tcc_postgres_vector pg_isready -U postgres
+```
+
+A resposta esperada é `accepting connections`. Se aparecer outra coisa, aguarde alguns segundos e repita.
+
+### Passo 5 — Executar o ETL (criar e popular a base de vetores)
+
+```bash
+python etp_kaggle.py
+```
+
+Este passo lê os CSVs, calcula as 8 dimensões, cria a extensão `vector` e a tabela `players_vectors_8d`, e insere os atletas. Ao final, imprime algo como:
+
+```
+[OK] ETL Determinístico concluído! 2455 atletas em players_vectors_8d.
+[INFO] Versão pgvector no banco: <versão>
+```
+
+### Passo 6 — Executar o benchmark
+
+```bash
+python benchmark_8d.py
+```
+
+O script percorre as três escalas, testa os três métodos e, ao final, grava o arquivo **`results_8d_oficial.csv`**.
+
+> Esta etapa pode demorar, pois executa centenas de consultas para cada configuração, em três escalas. Deixe a máquina sem outras cargas pesadas para não distorcer as medições.
+
+### Passo 7 — Gerar os gráficos
+
+```bash
+python gerar_graficos.py
+```
+
+Os gráficos são salvos em `graficos_tcc/`.
+
+### Passo 8 — Encerrar o ambiente
+
+```bash
+docker compose down        # para o banco (mantém os dados no volume)
+docker compose down -v     # para o banco e APAGA os dados (recomeçar do zero)
+```
+
+---
+
+## 8. Reproduzindo tabelas e gráficos
+
+### Gráficos
+
+O script `gerar_graficos.py` lê `results_8d_oficial.csv` e produz, em `graficos_tcc/`:
+
+| Arquivo | O que mostra |
 |---|---|
-| PostgreSQL | Armazenamento e gerenciamento dos dados. |
-| pgvector | Extensão para armazenamento, indexação e busca vetorial. |
-| Python | Execução dos benchmarks, processamento de dados, análises estatísticas e geração de gráficos. |
-| Docker | Configuração e execução do ambiente do banco de dados. |
-| Docker Compose | Gerenciamento dos serviços e ambiente PostgreSQL. |
-| SQL | Consultas, manipulação e operações no banco de dados. |
-| CSV | Armazenamento dos resultados experimentais e conjuntos de dados utilizados nas análises. |
-| Git | Controle de versão. |
-| GitHub | Versionamento, documentação e disponibilização do projeto. |
+| `grafico_tradeoff_latency_recall_50k.png` | Trade-off entre latência média e Recall@10 (N = 50.000) |
+| `grafico_sensibilidade_hiperparametros.png` | Sensibilidade do recall aos hiperparâmetros (N = 50.000) |
+| `grafico_tempo_construcao_50k.png` | Tempo de construção dos índices (N = 50.000) |
+| `grafico_ocupacao_disco_50k.png` | Espaço em disco dos índices (N = 50.000) |
 
----
+> Você **não precisa** rodar o benchmark de novo para gerar os gráficos: basta ter o `results_8d_oficial.csv` (já incluído neste repositório) e executar o Passo 7.
 
-## Banco de dados vetorial
+### Tabelas
 
-O pgvector é uma extensão do PostgreSQL que permite armazenar, manipular e consultar vetores diretamente no banco de dados.
-
-Sua utilização possibilita integrar dados relacionais tradicionais com representações vetoriais, permitindo executar consultas de similaridade sem a necessidade de utilizar exclusivamente sistemas especializados em bancos de dados vetoriais.
-
-Entre os recursos disponibilizados estão:
-
-- Armazenamento de embeddings.
-- Comparação de vetores.
-- Busca por vizinhos mais próximos.
-- Busca exata.
-- Busca aproximada.
-- Indexação vetorial.
-- Utilização de diferentes métricas de distância.
-- Integração com estruturas relacionais do PostgreSQL.
-
-Documentação oficial:
-
-https://github.com/pgvector/pgvector
-
----
-
-## Busca vetorial
-
-A busca vetorial utiliza representações numéricas de dados para identificar elementos semelhantes a partir de métricas matemáticas.
-
-Embeddings podem representar textos, documentos, imagens ou outros tipos de dados, permitindo que elementos semelhantes sejam identificados por meio de suas posições em um espaço vetorial.
-
-### Métricas utilizadas pelo pgvector
-
-O pgvector disponibiliza diferentes operadores de comparação vetorial:
-
-| Operador | Descrição |
-|---|---|
-| `<->` | Distância Euclidiana (L2). |
-| `<#>` | Produto interno negativo (Negative Inner Product). |
-| `<=>` | Distância de cosseno (Cosine Distance). |
-
-A escolha da métrica influencia a maneira como os vetores são comparados e deve considerar as características do conjunto de dados e a representação utilizada.
-
----
-
-## Indexação vetorial
-
-Os mecanismos de indexação podem melhorar a eficiência da recuperação de vetores, especialmente em conjuntos de dados maiores, reduzindo a necessidade de comparar diretamente todos os elementos armazenados.
-
-O pgvector disponibiliza diferentes estratégias de indexação para busca aproximada.
-
-### HNSW
-
-O HNSW (Hierarchical Navigable Small World) é um algoritmo de busca aproximada de vizinhos mais próximos baseado em grafos hierárquicos.
-
-Sua estrutura utiliza diferentes camadas de grafos para facilitar a navegação entre vetores e localizar elementos semelhantes.
-
-Entre seus parâmetros estão:
-
-- **m:** controla o número de conexões utilizadas por elemento no grafo.
-- **ef_construction:** controla o tamanho da lista de candidatos utilizada durante a construção do índice.
-- **ef_search:** controla a quantidade de candidatos considerados durante a busca.
-
-Esses parâmetros podem influenciar o desempenho da construção do índice, a latência das consultas e a qualidade dos resultados recuperados.
-
-### IVFFlat
-
-O IVFFlat é um mecanismo de indexação aproximada que utiliza agrupamentos de vetores para restringir a área pesquisada durante a recuperação de dados.
-
-Os vetores são organizados em listas, permitindo que a consulta investigue determinados agrupamentos em vez de percorrer necessariamente todo o conjunto de dados.
-
-Entre seus parâmetros estão:
-
-- **lists:** quantidade de listas utilizadas na organização dos vetores.
-- **probes:** quantidade de listas investigadas durante a consulta.
-
-A configuração desses parâmetros pode influenciar o desempenho das consultas e a qualidade dos resultados recuperados.
-
----
-
-## Benchmark
-
-O projeto possui um módulo de benchmark destinado à execução de experimentos de busca vetorial, coleta de métricas e geração de dados para análise.
-
-O benchmark permite avaliar o comportamento do sistema a partir dos resultados gerados durante os experimentos, possibilitando a análise de aspectos como escalabilidade, consumo de memória, latência e qualidade da recuperação.
-
-### Métricas analisadas
-
-| Métrica | Descrição |
-|---|---|
-| Latência média | Tempo médio necessário para executar as consultas experimentais. |
-| Recall@10 | Métrica utilizada para avaliar a qualidade da recuperação, considerando os resultados relevantes entre os 10 primeiros retornados. |
-| Ocupação de memória | Análise do consumo de memória observado durante os experimentos. |
-| Escalabilidade | Análise do comportamento do desempenho conforme as condições ou dimensões experimentais são alteradas. |
-| Trade-off | Investigação da relação entre latência e qualidade da recuperação, representada pelo Recall@10. |
-
-### Análise de desempenho
-
-Os resultados do benchmark são armazenados em arquivos CSV, permitindo posteriormente a análise dos dados e a geração de gráficos.
-
-A avaliação busca compreender como o comportamento da busca vetorial pode variar conforme as condições experimentais, possibilitando investigar a relação entre eficiência, recursos computacionais e qualidade dos resultados.
-
----
-
-## Análise estatística do futebol
-
-Além do benchmark vetorial, o projeto possui um módulo de análise estatística desenvolvido em Python, utilizando arquivos CSV contendo dados históricos do futebol.
-
-Esse módulo permite selecionar uma temporada e um clube para realizar análises específicas, filtrando os dados de acordo com os parâmetros definidos no código.
-
-### Estatísticas analisadas
-
-- Cartões recebidos por jogadores.
-- Distribuição de cartões por posição.
-- Gols por período da partida.
-- Artilharia do clube selecionado.
-
-### Configuração da análise
-
-A análise permite definir a temporada e o clube que serão utilizados como filtros.
-
-Exemplo de configuração:
+Todos os números das tabelas do artigo vêm do `results_8d_oficial.csv`. Exemplo para listar os resultados de uma escala:
 
 ```python
-ANO_FILTRO = 2019
-CLUBE_FILTRO = "Flamengo"
+import pandas as pd
+
+df = pd.read_csv("results_8d_oficial.csv")
+forced = df[df["mode"] != "Natural Planner"]
+
+tabela = forced[forced["scale"] == 50000][
+    ["method", "config", "lat_avg", "lat_p95", "recall", "build_time", "size_mb"]
+]
+print(tabela.to_string(index=False))
 ```
 
-Os valores podem ser alterados para selecionar outra temporada ou clube, conforme os dados disponíveis nos arquivos CSV.
+Troque `50000` por `2455` ou `10000` para as outras escalas.
 
-### Resultados da análise
+### Colunas do `results_8d_oficial.csv`
 
-A análise estatística permite explorar características de um determinado clube, investigando aspectos relacionados à disciplina dos jogadores, distribuição de gols ao longo da partida e desempenho ofensivo individual.
-
-O objetivo desse módulo é permitir uma exploração dos dados históricos do futebol por meio de filtros e análises estatísticas, contribuindo para a compreensão de padrões relacionados às equipes e aos jogadores.
-
----
-
-## Fluxo de execução
-
-O projeto possui um fluxo de execução composto por etapas de configuração do ambiente, preparação dos dados, execução dos experimentos, geração de gráficos e análise estatística.
-
-```mermaid
-flowchart TD
-    A[Docker Compose] --> B[PostgreSQL]
-    B --> C[etp_kagle]
-    C --> D[Preparação dos dados]
-    D --> E[Benchmark vetorial]
-    E --> F[Arquivo CSV de resultados]
-    F --> G[Gerar gráficos]
-    G --> H[Gráficos em graficos_tcc]
-    I[Arquivos CSV de futebol] --> J[analise_estatistica_tcc]
-    J --> K[Estatísticas do clube]
-```
+| Coluna | Significado |
+|---|---|
+| `scale` | Número de vetores na tabela (N) |
+| `table_size_mb` | Tamanho da tabela base em disco (MB) |
+| `method` | Sequential Scan, IVFFlat ou HNSW |
+| `mode` | Forced SeqScan, Forced IndexScan ou Natural Planner |
+| `config` | Hiperparâmetros testados (ex.: `lists=100, probes=5`) |
+| `audited_node_type` | Tipo de nó do plano de execução efetivamente usado |
+| `lat_avg`, `lat_median`, `lat_std`, `lat_p95`, `lat_p99` | Latência no cliente (ms) |
+| `lat_engine_avg` | Latência média reportada pelo motor via `EXPLAIN ANALYZE` (ms) |
+| `recall` | Recall@10 médio |
+| `build_time` | Tempo de construção do índice (s) |
+| `size_mb` | Tamanho do índice em disco (MB) |
 
 ---
 
-## Como executar o projeto
+## 9. Ambiente Docker
 
-### 1. Inicializar o PostgreSQL
+O arquivo `docker-compose.yml` sobe um único serviço:
 
-O primeiro passo é executar o `docker-compose`, responsável por configurar e iniciar o ambiente PostgreSQL utilizado pelo projeto.
+| Item | Valor |
+|---|---|
+| Imagem | `pgvector/pgvector:pg16` (PostgreSQL 16 com pgvector) |
+| Contêiner | `tcc_postgres_vector` |
+| Banco / usuário / senha | `tcc_sports` / `postgres` / `postgres` |
+| Porta | `5432` |
+| Limite de CPU | 2 CPUs |
+| Limite de memória | 4 GB (sem uso adicional de swap) |
+| Persistência | volume `pgdata` |
 
-O ambiente deve estar devidamente inicializado antes de executar os scripts Python que dependem do banco de dados.
+Parâmetros do PostgreSQL definidos no `command`:
 
-### 2. Executar a preparação dos dados
+- `max_parallel_workers_per_gather=0` e `max_parallel_maintenance_workers=0`: **desativam o paralelismo**, de modo que as comparações entre métodos sejam justas e menos sujeitas a variações de hardware;
+- `maintenance_work_mem=512MB`: memória disponível para a construção dos índices.
 
-Após iniciar o banco de dados, executar o script `etp_kagle`, responsável pela etapa de preparação dos dados utilizados no projeto.
-
-### 3. Executar o benchmark
-
-Depois da preparação dos dados, executar o script de benchmark.
-
-Essa etapa realiza os experimentos e gera um arquivo CSV contendo os resultados coletados.
-
-### 4. Gerar os gráficos
-
-Após a geração do CSV pelo benchmark, executar o script `gerar_grafico`.
-
-O script produz três gráficos, armazenados na pasta `graficos_tcc`:
-
-- **Escalabilidade:** visualização dos resultados relacionados à escalabilidade dos experimentos.
-- **Ocupação de memória:** visualização dos dados relacionados ao consumo de memória.
-- **Trade-off entre latência média e Recall@10:** análise da relação entre tempo de consulta e qualidade da recuperação.
-
-### 5. Executar a análise estatística
-
-Por último, executar o script `analise_estatistica_tcc`.
-
-Esse script utiliza os arquivos CSV armazenados na pasta `arquivos`, aplica os filtros definidos e gera análises estatísticas relacionadas ao clube selecionado.
-
-As análises incluem:
-
-- Cartões por jogador.
-- Cartões por posição.
-- Gols por período.
-- Artilharia do clube.
+> As credenciais são para uso **local de pesquisa**. Não use essa configuração em produção.
 
 ---
 
-## Organização dos resultados
+## 10. Resultados de referência
 
-Os resultados do benchmark são armazenados em arquivos CSV, que servem como base para a geração dos gráficos e análise experimental.
+Exemplos obtidos com **N = 50.000** vetores, k = 10, no ambiente do autor (os valores variam conforme o hardware):
 
-Os gráficos produzidos pelo script `gerar_grafico` são armazenados na pasta:
+| Método | Configuração | Latência média (ms) | Recall@10 | Construção (s) | Índice (MB) |
+|---|---|---:|---:|---:|---:|
+| Sequential Scan | n/a | 9,29 | 1,0000 | n/a | n/a |
+| IVFFlat | lists=100, probes=1 | 0,85 | 0,9060 | 0,236 | 2,90 |
+| IVFFlat | lists=100, probes=5 | 1,62 | 1,0000 | 0,236 | 2,90 |
+| IVFFlat | lists=200, probes=5 | 1,12 | 0,9985 | 0,322 | 3,33 |
+| HNSW | m=16, efc=64, ef=40 | 0,81 | 1,0000 | 8,350 | 15,96 |
+| HNSW | m=32, efc=128, ef=40 | 0,90 | 1,0000 | 26,497 | 26,08 |
 
-```text
-graficos_tcc/
-```
-
-Os arquivos CSV utilizados na análise estatística do futebol estão organizados na pasta:
-
-```text
-arquivos/
-```
-
-Essa organização permite separar os dados utilizados na análise futebolística dos resultados produzidos pelos experimentos de busca vetorial.
+O conjunto completo de resultados (todas as escalas e configurações) está em `results_8d_oficial.csv`.
 
 ---
 
-## Resultados experimentais
+## 11. Personalizando o experimento
 
-Os resultados dos experimentos são utilizados para avaliar o comportamento da busca vetorial no ambiente configurado.
+Principais pontos de ajuste em `benchmark_8d.py`:
 
-A análise dos resultados contempla aspectos relacionados a:
+| O que alterar | Onde |
+|---|---|
+| Conexão com o banco | dicionário `DB_CONFIG` |
+| Escalas testadas | `scales = [n_real, 10000, 50000]` em `run_benchmark()` |
+| Quantidade de consultas | `n_queries=200` em `generate_query_vectors` |
+| Valores de `lists` (IVFFlat) | `ivf_lists_grid` (varia conforme a escala) |
+| Valores de `probes` | lista `[1, 5, 10, 20]` |
+| Configurações do HNSW | `hnsw_configs` e lista de `ef_search` |
+| Sementes aleatórias | parâmetro `seed` (dados: `42`, consultas: `100`) |
 
-- Escalabilidade.
-- Consumo de memória.
-- Latência média.
-- Recall@10.
-- Relação entre desempenho e qualidade da recuperação.
+As grades de `lists` usadas são:
 
-Os gráficos gerados permitem visualizar o comportamento das métricas e auxiliar na interpretação dos resultados obtidos durante os experimentos.
-
-As conclusões devem considerar as configurações utilizadas, as características do conjunto de dados e as condições do ambiente experimental.
-
----
-
-## Limitações experimentais
-
-Os resultados obtidos em benchmarks estão sujeitos às características do ambiente utilizado, incluindo:
-
-- Hardware.
-- Sistema operacional.
-- Versão do PostgreSQL.
-- Versão do pgvector.
-- Configuração dos índices.
-- Dimensão dos vetores.
-- Volume de dados.
-- Parâmetros de busca.
-- Configuração do Docker.
-- Condições de execução dos experimentos.
-
-Essas características devem ser consideradas durante a interpretação e comparação dos resultados.
+| Escala | `lists` testados |
+|---|---|
+| N < 10.000 | 10, 25, 50 |
+| N = 10.000 | 10, 25, 50, 100 |
+| N > 10.000 | 50, 100, 200 |
 
 ---
 
-## Referências
+## 12. Problemas comuns
 
-- PostgreSQL — https://www.postgresql.org/
-- pgvector — https://github.com/pgvector/pgvector
-- Documentação oficial do PostgreSQL — https://www.postgresql.org/docs/
-- Docker — https://www.docker.com/
-- Docker Compose — https://docs.docker.com/compose/
+**`psycopg2.OperationalError: connection refused`**
+O banco ainda não está de pé. Rode `docker compose ps`, confira se o contêiner está `running` e aguarde alguns segundos.
+
+**Porta 5432 já em uso**
+Você provavelmente tem outro PostgreSQL local. Pare-o ou troque o mapeamento em `docker-compose.yml` (por exemplo `"5433:5432"`) e ajuste `"port"` em `DB_CONFIG` nos scripts `etp_kaggle.py` e `benchmark_8d.py`.
+
+**`FileNotFoundError` ao rodar o `etp_kaggle.py`**
+Os CSVs não estão em `arquivos/`. Veja o [Passo 3](#passo-3--colocar-os-dados-do-kaggle-na-pasta-arquivos).
+
+**`relation "players_vectors_8d" does not exist` ao rodar o benchmark**
+O ETL (Passo 5) não foi executado. Rode `python etp_kaggle.py` antes.
+
+**Erro ao instalar `psycopg2`**
+Este projeto usa `psycopg2-binary`, que dispensa compilação. Se mesmo assim falhar, atualize o pip (`pip install --upgrade pip`).
+
+**Quero recomeçar do zero**
+`docker compose down -v` apaga o volume do banco. Depois repita a partir do Passo 4.
 
 ---
 
-## Autor
+## 13. Reprodutibilidade e limitações
 
-**Matheus Ribeiro**
-
-Trabalho de Conclusão de Curso — Engenharia da Computação.
-
-GitHub: https://github.com/Matheus-1895
-
----
-
-## Licença
-
-Projeto desenvolvido para fins acadêmicos e de pesquisa.
-
-A definição de uma licença de distribuição poderá ser realizada posteriormente, conforme a finalidade e as condições de disponibilização do código.
+- **Sementes fixas** garantem os mesmos dados sintéticos e as mesmas consultas a cada execução.
+- **Tempos absolutos mudam** de máquina para máquina (CPU, disco, outros processos). O que deve se manter é a **tendência** entre os métodos.
+- O ambiente Docker limita CPU/memória e desativa o paralelismo para tornar a comparação mais controlada.
+- Os dados sintéticos (10.000 e 50.000) derivam da base real com ruído gaussiano e **não** representam novos atletas.
+- O modo **Natural Planner** usa **uma única consulta** por configuração; os resultados estatisticamente mais robustos são os do modo forçado (200 consultas).
+- Os vetores têm **8 dimensões**; o comportamento dos índices pode ser diferente em dimensões mais altas.
